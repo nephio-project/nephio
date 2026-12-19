@@ -33,6 +33,7 @@ import (
 	"code.gitea.io/sdk/gitea"
 	"github.com/go-logr/logr"
 	git "github.com/nephio-project/nephio/controllers/pkg/git"
+	gittypes "github.com/nephio-project/nephio/controllers/pkg/git/types"
 	"github.com/nephio-project/nephio/controllers/pkg/resource"
 	"github.com/stretchr/testify/require"
 )
@@ -86,34 +87,131 @@ func TestClient(t *testing.T) {
 // are held as IDs carrying names because the two resolve from the same path
 // segment, and a fake that cannot tell them apart cannot show the difference.
 type giteaServer struct {
-	mu             sync.Mutex
-	byID           map[int64]string
-	seen           []string
-	failListStatus int
-	pageAnyway     bool
-	listBody       string
+	mu                sync.Mutex
+	version           string
+	byID              map[int64]string
+	nextID            int64
+	seen              []string
+	createdScopes     [][]string
+	failListStatus    int
+	alwaysFirstPage   bool
+	truncateAfterPage int
+	listBody          string
 }
 
 func newGiteaServer(t *testing.T, byID map[int64]string) (*httptest.Server, *giteaServer) {
+	return newGiteaServerWithVersion(t, "1.19.3", byID)
+}
+
+func newGiteaServerWithVersion(t *testing.T, version string, byID map[int64]string) (*httptest.Server, *giteaServer) {
 	t.Helper()
-	state := &giteaServer{byID: byID}
+	var maxID int64
+	for id := range byID {
+		if id > maxID {
+			maxID = id
+		}
+	}
+	state := &giteaServer{
+		version: version,
+		byID:    byID,
+		nextID:  maxID + 1,
+	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The SDK reads the version before it will send a token name.
+		// The SDK reads the version before it will send version-gated calls.
 		if strings.HasSuffix(r.URL.Path, "/version") {
-			_, _ = w.Write([]byte(`{"version":"1.19.3"}`))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"version":%q}`, state.version)
 			return
 		}
 		state.mu.Lock()
 		defer state.mu.Unlock()
 		state.seen = append(state.seen, r.Method+" "+r.URL.RequestURI())
-		if r.Method == http.MethodDelete {
+		switch r.Method {
+		case http.MethodDelete:
 			state.serveDelete(w, path.Base(r.URL.Path))
-			return
+		case http.MethodPost:
+			state.serveCreate(w, r)
+		default:
+			state.serveList(w, r)
 		}
-		state.serveList(w, r)
 	}))
 	t.Cleanup(server.Close)
 	return server, state
+}
+
+// serveCreate models Gitea's access-token scope rules across versions:
+// 1.19.x accepts legacy scopes (e.g. "repo") and rejects 1.20+ fine-grained scopes;
+// 1.27.x requires at least one scope and accepts 1.20+ fine-grained scopes while
+// rejecting legacy "repo".
+func (s *giteaServer) serveCreate(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Name   string   `json:"name"`
+		Scopes []string `json:"scopes"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"invalid json"}`))
+		return
+	}
+	s.createdScopes = append(s.createdScopes, append([]string(nil), req.Scopes...))
+
+	modern := !strings.HasPrefix(s.version, "1.19.")
+	if modern {
+		if len(req.Scopes) == 0 {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"message":"access token must have a scope"}`))
+			return
+		}
+		validModern := map[string]bool{
+			"all":                true,
+			"public-only":        true,
+			"write:repository":   true,
+			"read:repository":    true,
+			"write:organization": true,
+			"read:organization":  true,
+			"write:user":         true,
+			"read:user":          true,
+			"write:notification": true,
+			"read:notification":  true,
+			"write:package":      true,
+			"read:package":       true,
+			"write:issue":        true,
+			"read:issue":         true,
+			"write:admin":        true,
+			"read:admin":         true,
+		}
+		for _, sc := range req.Scopes {
+			if !validModern[sc] {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"message":"invalid access token scope: %s"}`, sc)
+				return
+			}
+		}
+	} else {
+		for _, sc := range req.Scopes {
+			if strings.HasPrefix(sc, "write:repository") || strings.HasPrefix(sc, "read:repository") ||
+				strings.HasPrefix(sc, "write:organization") || strings.HasPrefix(sc, "read:organization") ||
+				sc == "public-only" {
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = fmt.Fprintf(w, `{"message":"invalid access token scope: %s"}`, sc)
+				return
+			}
+		}
+	}
+
+	id := s.nextID
+	s.nextID++
+	if s.byID == nil {
+		s.byID = map[int64]string{}
+	}
+	s.byID[id] = req.Name
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_ = json.NewEncoder(w).Encode(&gitea.AccessToken{
+		ID:    id,
+		Name:  req.Name,
+		Token: "tok-" + req.Name,
+	})
 }
 
 // serveDelete resolves the path segment the way Gitea's handler does: through
@@ -163,12 +261,16 @@ func (s *giteaServer) serveList(w http.ResponseWriter, r *http.Request) {
 	// the page it sends.
 	w.Header().Set("X-Total-Count", strconv.Itoa(len(ids)))
 
-	if page, _ := strconv.Atoi(r.URL.Query().Get("page")); page != 0 || s.pageAnyway {
+	page, _ := strconv.Atoi(r.URL.Query().Get("page"))
+	forcePaging := strings.HasPrefix(s.version, "1.26.") || strings.HasPrefix(s.version, "1.27.")
+	if s.truncateAfterPage > 0 && page > s.truncateAfterPage {
+		ids = nil
+	} else if page != 0 || forcePaging {
 		size, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		if size <= 0 {
 			size = 30
 		}
-		if page < 1 {
+		if page < 1 || s.alwaysFirstPage {
 			page = 1
 		}
 		start := min((page-1)*size, len(ids))
@@ -189,13 +291,6 @@ func (s *giteaServer) failListingWith(code int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failListStatus = code
-}
-
-// pageTheListAnyway models a server that ignores page 0 and sends a page.
-func (s *giteaServer) pageTheListAnyway() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.pageAnyway = true
 }
 
 // answerListWith replaces the list body, for answers a real server would not
@@ -357,7 +452,7 @@ func TestDeleteAccessToken(t *testing.T) {
 		require.NoError(t, err, "no token carries that name, which is what deletion asks for")
 		require.Nil(t, resp, "nothing was deleted, so there is no delete response")
 		require.Equal(t, []string{"some-other-cluster"}, state.names())
-		require.Equal(t, []string{"GET /api/v1/users/someone/tokens?limit=0&page=0"}, state.requests(),
+		require.Equal(t, []string{"GET /api/v1/users/someone/tokens?limit=0&page=1"}, state.requests(),
 			"the list settles it and no DELETE follows")
 	})
 
@@ -381,9 +476,10 @@ func TestDeleteAccessToken(t *testing.T) {
 		require.NotContains(t, state.names(), "34")
 		require.Contains(t, state.names(), "cluster-34", "ID 34 is a different token")
 		require.Equal(t, []string{
-			"GET /api/v1/users/someone/tokens?limit=0&page=0",
+			"GET /api/v1/users/someone/tokens?limit=0&page=1",
+			"GET /api/v1/users/someone/tokens?limit=0&page=2",
 			"DELETE /api/v1/users/someone/tokens/99",
-		}, state.requests(), "page 0 turns pagination off, and the delete goes by the resolved ID")
+		}, state.requests(), "pagination walks each page, and the delete goes by the resolved ID")
 	})
 
 	// A lookup that did not happen must not read as a token that is not there.
@@ -412,7 +508,7 @@ func TestDeleteAccessToken(t *testing.T) {
 	// are the answers that do not establish it, and reading any of them as
 	// absence takes the finalizer off a credential that is still live.
 	t.Run("a list that is not the whole list is not absence", func(t *testing.T) {
-		t.Run("the server paged anyway", func(t *testing.T) {
+		t.Run("the server truncated after the first page", func(t *testing.T) {
 			tokens := map[int64]string{}
 			for id := int64(1); id <= 40; id++ {
 				tokens[id] = fmt.Sprintf("cluster-%02d", id)
@@ -420,7 +516,25 @@ func TestDeleteAccessToken(t *testing.T) {
 			tokens[99] = "34"
 
 			server, state := newGiteaServer(t, tokens)
-			state.pageTheListAnyway()
+			state.truncateAfterPage = 1
+			r := giteaAdapter(t, server)
+
+			resp, err := r.DeleteAccessToken("34")
+			require.Error(t, err)
+			require.Nil(t, resp)
+			require.Contains(t, err.Error(), "of 41 tokens")
+			require.Contains(t, state.names(), "34", "nothing was deleted")
+		})
+
+		t.Run("the server repeated the first page", func(t *testing.T) {
+			tokens := map[int64]string{}
+			for id := int64(1); id <= 40; id++ {
+				tokens[id] = fmt.Sprintf("cluster-%02d", id)
+			}
+			tokens[99] = "34"
+
+			server, state := newGiteaServer(t, tokens)
+			state.alwaysFirstPage = true
 			r := giteaAdapter(t, server)
 
 			resp, err := r.DeleteAccessToken("34")
@@ -543,4 +657,151 @@ func TestGiteaReadsNameAsID(t *testing.T) {
 			require.Equal(t, readsAsID, giteaReadsNameAsID(name))
 		})
 	}
+}
+
+func TestCreateAccessToken(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Gitea 1.19.3 keeps legacy repo scope", func(t *testing.T) {
+		server, state := newGiteaServerWithVersion(t, "1.19.3", map[int64]string{})
+		r := giteaAdapter(t, server)
+
+		tok, resp, err := r.CreateAccessToken(gittypes.CreateAccessTokenOption{
+			Name:   "cluster-token",
+			Scopes: []gittypes.AccessTokenScope{gittypes.AccessTokenScopeRepo},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+		require.Equal(t, "cluster-token", tok.Name)
+		require.Equal(t, [][]string{{"repo"}}, state.createdScopes)
+	})
+
+	t.Run("Gitea 1.27.3 maps repo scope to write:repository", func(t *testing.T) {
+		server, state := newGiteaServerWithVersion(t, "1.27.3", map[int64]string{})
+		r := giteaAdapter(t, server)
+
+		tok, resp, err := r.CreateAccessToken(gittypes.CreateAccessTokenOption{
+			Name:   "cluster-token",
+			Scopes: []gittypes.AccessTokenScope{gittypes.AccessTokenScopeRepo},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, http.StatusCreated, resp.StatusCode)
+		require.Equal(t, "cluster-token", tok.Name)
+		require.Equal(t, [][]string{{"write:repository"}}, state.createdScopes)
+	})
+
+	t.Run("Gitea 1.27.3 translates and deduplicates legacy scopes and preserves modern scopes", func(t *testing.T) {
+		server, state := newGiteaServerWithVersion(t, "1.27.3", map[int64]string{})
+		r := giteaAdapter(t, server)
+
+		_, resp, err := r.CreateAccessToken(gittypes.CreateAccessTokenOption{
+			Name: "multi-scope",
+			Scopes: []gittypes.AccessTokenScope{
+				gittypes.AccessTokenScopeRepo,
+				gittypes.AccessTokenScopeRepoStatus,
+				gittypes.AccessTokenScopeReadOrg,
+				gittypes.AccessTokenScope("read:issue"),
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Equal(t, [][]string{{"write:repository", "read:organization", "read:issue"}}, state.createdScopes)
+	})
+
+	t.Run("transport error does not panic on nil response", func(t *testing.T) {
+		server, _ := newGiteaServerWithVersion(t, "1.27.3", map[int64]string{})
+		r := giteaAdapter(t, server)
+		server.Close()
+
+		require.NotPanics(t, func() {
+			tok, resp, err := r.CreateAccessToken(gittypes.CreateAccessTokenOption{
+				Name:   "cluster-token",
+				Scopes: []gittypes.AccessTokenScope{gittypes.AccessTokenScopeRepo},
+			})
+			require.Error(t, err)
+			require.Nil(t, tok)
+			require.Nil(t, resp)
+		})
+	})
+}
+
+func TestListAccessTokens(t *testing.T) {
+	t.Parallel()
+
+	for _, ver := range []string{"1.19.3", "1.27.3"} {
+		t.Run("Page -1 walks all pages on Gitea "+ver, func(t *testing.T) {
+			tokens := map[int64]string{}
+			for id := int64(1); id <= 35; id++ {
+				tokens[id] = fmt.Sprintf("cluster-%02d", id)
+			}
+			server, state := newGiteaServerWithVersion(t, ver, tokens)
+			r := giteaAdapter(t, server)
+
+			got, resp, err := r.ListAccessTokens(gittypes.ListAccessTokensOptions{
+				ListOptions: gittypes.ListOptions{Page: -1},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Len(t, got, 35)
+			require.Equal(t, "cluster-35", got[34].Name)
+			require.Equal(t, []string{
+				"GET /api/v1/users/someone/tokens?limit=0&page=1",
+				"GET /api/v1/users/someone/tokens?limit=0&page=2",
+			}, state.requests())
+		})
+	}
+
+	t.Run("explicit page returns only that page", func(t *testing.T) {
+		tokens := map[int64]string{}
+		for id := int64(1); id <= 35; id++ {
+			tokens[id] = fmt.Sprintf("cluster-%02d", id)
+		}
+		server, state := newGiteaServerWithVersion(t, "1.27.3", tokens)
+		r := giteaAdapter(t, server)
+
+		got, resp, err := r.ListAccessTokens(gittypes.ListAccessTokensOptions{
+			ListOptions: gittypes.ListOptions{Page: 2},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.Len(t, got, 5)
+		require.Equal(t, []string{"GET /api/v1/users/someone/tokens?limit=0&page=2"}, state.requests())
+	})
+
+	t.Run("transport error does not panic on nil response", func(t *testing.T) {
+		server, _ := newGiteaServerWithVersion(t, "1.27.3", map[int64]string{})
+		r := giteaAdapter(t, server)
+		server.Close()
+
+		require.NotPanics(t, func() {
+			got, resp, err := r.ListAccessTokens(gittypes.ListAccessTokensOptions{
+				ListOptions: gittypes.ListOptions{Page: -1},
+			})
+			require.Error(t, err)
+			require.Nil(t, got)
+			require.Nil(t, resp)
+		})
+	})
+}
+
+func TestDeleteAccessTokenOnGitea127PastFirstPage(t *testing.T) {
+	t.Parallel()
+
+	tokens := map[int64]string{}
+	for id := int64(1); id <= 36; id++ {
+		tokens[id] = fmt.Sprintf("cluster-%02d", id)
+	}
+	tokens[99] = "34"
+
+	server, state := newGiteaServerWithVersion(t, "1.27.3", tokens)
+	r := giteaAdapter(t, server)
+
+	resp, err := r.DeleteAccessToken("34")
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	require.NotContains(t, state.names(), "34")
+	require.Contains(t, state.names(), "cluster-34")
 }

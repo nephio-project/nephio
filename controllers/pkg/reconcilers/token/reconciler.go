@@ -208,7 +208,9 @@ func (r *reconciler) createToken(ctx context.Context, gitClient git.Client, cr *
 	// For other providers, check if token already exists
 	tokenFound := false
 	if provider != git.ProviderGitHub {
-		tokens, _, err := gitClient.ListAccessTokens(types.ListAccessTokensOptions{})
+		tokens, _, err := gitClient.ListAccessTokens(types.ListAccessTokensOptions{
+			ListOptions: types.ListOptions{Page: -1},
+		})
 		if err != nil {
 			log.Error(err, "cannot list tokens")
 			cr.SetConditions(infrav1alpha1.Failed(err.Error()))
