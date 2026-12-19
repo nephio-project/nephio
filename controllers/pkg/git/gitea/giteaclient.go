@@ -248,11 +248,9 @@ func (r *gc) DeleteAccessToken(value interface{}) (*gittypes.Response, error) {
 func (r *gc) deleteAccessTokenNamed(name string) (*gittypes.Response, error) {
 	r.l.Info("resolving a token name the git server would read as an id", "name", name)
 
-	// Page -1 disables pagination. A page holds 30 tokens by default and the
-	// one being deleted may be past it.
-	tokens, listed, err := r.giteaClient.ListAccessTokens(gitea.ListAccessTokensOptions{
-		ListOptions: gitea.ListOptions{Page: -1},
-	})
+	// Walk pages starting at 1 rather than relying on Page: -1 (page=0), which
+	// Gitea >= 1.26 treats as page 1 (default 30 tokens).
+	tokens, listed, err := r.listAllAccessTokens(0)
 	if err != nil {
 		// No response: the caller reads a 404 as the token being gone, and a
 		// lookup that failed has not established that.
@@ -304,6 +302,67 @@ func (r *gc) deleteAccessTokenNamed(name string) (*gittypes.Response, error) {
 	return nil, nil
 }
 
+// listAllAccessTokens walks pages starting at 1 so token listing works on both
+// older Gitea (where page=0 disabled pagination) and Gitea >= 1.26 (where
+// page=0 is treated as page 1). The token list endpoint does not emit a Link
+// header, so pagination stops when X-Total-Count is reached, a page is empty,
+// or a server repeats already-seen tokens.
+func (r *gc) listAllAccessTokens(pageSize int) ([]*gitea.AccessToken, *gitea.Response, error) {
+	var all []*gitea.AccessToken
+	var lastResp *gitea.Response
+	seenIDs := make(map[int64]struct{})
+
+	for page := 1; ; page++ {
+		batch, resp, err := r.giteaClient.ListAccessTokens(gitea.ListAccessTokensOptions{
+			ListOptions: gitea.ListOptions{
+				Page:     page,
+				PageSize: pageSize,
+			},
+		})
+		if err != nil {
+			return nil, resp, err
+		}
+		lastResp = resp
+
+		if len(batch) == 0 {
+			break
+		}
+
+		// Guard against a server that ignores the page parameter and repeats
+		// page 1 forever while reporting a larger X-Total-Count.
+		if page > 1 {
+			hasPositiveID := false
+			newPositiveID := false
+			for _, t := range batch {
+				if t != nil && t.ID > 0 {
+					hasPositiveID = true
+					if _, seen := seenIDs[t.ID]; !seen {
+						newPositiveID = true
+						break
+					}
+				}
+			}
+			if hasPositiveID && !newPositiveID {
+				break
+			}
+		}
+
+		for _, t := range batch {
+			if t != nil && t.ID > 0 {
+				seenIDs[t.ID] = struct{}{}
+			}
+		}
+		all = append(all, batch...)
+
+		total, counted := totalListed(resp)
+		if !counted || len(all) >= total {
+			break
+		}
+	}
+
+	return all, lastResp, nil
+}
+
 // totalListed reports how many rows the server says the list has.
 func totalListed(resp *gitea.Response) (int, bool) {
 	if resp == nil || resp.Response == nil {
@@ -317,38 +376,133 @@ func totalListed(resp *gitea.Response) (int, bool) {
 }
 
 func (r *gc) ListAccessTokens(opts gittypes.ListAccessTokensOptions) ([]*gittypes.AccessToken, *gittypes.Response, error) {
-	giteaOpts := gitea.ListAccessTokensOptions{
-		ListOptions: gitea.ListOptions{
-			Page:     opts.Page,
-			PageSize: opts.PageSize,
-		},
+	var (
+		tokens []*gitea.AccessToken
+		resp   *gitea.Response
+		err    error
+	)
+	if opts.Page < 0 {
+		tokens, resp, err = r.listAllAccessTokens(opts.PageSize)
+	} else {
+		giteaOpts := gitea.ListAccessTokensOptions{
+			ListOptions: gitea.ListOptions{
+				Page:     opts.Page,
+				PageSize: opts.PageSize,
+			},
+		}
+		tokens, resp, err = r.giteaClient.ListAccessTokens(giteaOpts)
 	}
-	tokens, resp, err := r.giteaClient.ListAccessTokens(giteaOpts)
 	if err != nil {
-		return nil, &gittypes.Response{Response: resp.Response}, err
+		return nil, wrapResponse(resp), err
 	}
-	var result []*gittypes.AccessToken
+	result := make([]*gittypes.AccessToken, 0, len(tokens))
 	for _, t := range tokens {
+		if t == nil {
+			continue
+		}
 		result = append(result, &gittypes.AccessToken{
 			ID:    t.ID,
 			Name:  t.Name,
 			Token: t.Token,
 		})
 	}
-	return result, &gittypes.Response{Response: resp.Response}, nil
+	return result, wrapResponse(resp), nil
 }
 
 func (r *gc) CreateAccessToken(opt gittypes.CreateAccessTokenOption) (*gittypes.AccessToken, *gittypes.Response, error) {
 	giteaOpt := gitea.CreateAccessTokenOption{
-		Name: opt.Name,
+		Name:   opt.Name,
+		Scopes: r.giteaScopesForServer(opt.Scopes),
 	}
 	token, resp, err := r.giteaClient.CreateAccessToken(giteaOpt)
 	if err != nil {
-		return nil, &gittypes.Response{Response: resp.Response}, err
+		return nil, wrapResponse(resp), err
 	}
 	return &gittypes.AccessToken{
 		ID:    token.ID,
 		Name:  token.Name,
 		Token: token.Token,
-	}, &gittypes.Response{Response: resp.Response}, nil
+	}, wrapResponse(resp), nil
+}
+
+// giteaScopesForServer maps provider-agnostic token scopes to the scope names
+// accepted by the connected Gitea server. Gitea 1.20 replaced legacy scopes
+// such as "repo" with fine-grained names like "write:repository" (and >= 1.22.3
+// requires at least one scope), whereas Gitea 1.19 rejects the 1.20+ names.
+func (r *gc) giteaScopesForServer(scopes []gittypes.AccessTokenScope) []gitea.AccessTokenScope {
+	if len(scopes) == 0 {
+		return nil
+	}
+	if r.giteaClient.CheckServerVersionConstraint(">= 1.20.0") == nil {
+		return translateScopesForGitea120(scopes)
+	}
+	res := make([]gitea.AccessTokenScope, 0, len(scopes))
+	for _, s := range scopes {
+		res = append(res, gitea.AccessTokenScope(s))
+	}
+	return res
+}
+
+func translateScopesForGitea120(scopes []gittypes.AccessTokenScope) []gitea.AccessTokenScope {
+	seen := make(map[gitea.AccessTokenScope]struct{}, len(scopes))
+	res := make([]gitea.AccessTokenScope, 0, len(scopes))
+	add := func(s gitea.AccessTokenScope) {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			res = append(res, s)
+		}
+	}
+
+	for _, s := range scopes {
+		switch s {
+		case gittypes.AccessTokenScopeAll:
+			add(gitea.AccessTokenScopeAll)
+		case gittypes.AccessTokenScopeRepo,
+			gittypes.AccessTokenScopeRepoStatus,
+			gittypes.AccessTokenScopeDeleteRepo,
+			gittypes.AccessTokenScopeAdminRepoHook,
+			gittypes.AccessTokenScopeWriteRepoHook:
+			add("write:repository")
+		case gittypes.AccessTokenScopeReadRepoHook:
+			add("read:repository")
+		case gittypes.AccessTokenScopePublicRepo:
+			add("public-only")
+			add("write:repository")
+		case gittypes.AccessTokenScopeAdminOrg,
+			gittypes.AccessTokenScopeWriteOrg,
+			gittypes.AccessTokenScopeAdminOrgHook:
+			add("write:organization")
+		case gittypes.AccessTokenScopeReadOrg:
+			add("read:organization")
+		case gittypes.AccessTokenScopeUser,
+			gittypes.AccessTokenScopeUserEmail,
+			gittypes.AccessTokenScopeUserFollow,
+			gittypes.AccessTokenScopeAdminPublicKey,
+			gittypes.AccessTokenScopeWritePublicKey,
+			gittypes.AccessTokenScopeAdminGPGKey,
+			gittypes.AccessTokenScopeWriteGPGKey,
+			gittypes.AccessTokenScopeAdminUserHook,
+			gittypes.AccessTokenScopeAdminApplication,
+			gittypes.AccessTokenScopeWriteApplication:
+			add("write:user")
+		case gittypes.AccessTokenScopeReadUser,
+			gittypes.AccessTokenScopeReadPublicKey,
+			gittypes.AccessTokenScopeReadGPGKey,
+			gittypes.AccessTokenScopeReadApplication:
+			add("read:user")
+		case gittypes.AccessTokenScopeNotification:
+			add("write:notification")
+		case gittypes.AccessTokenScopePackage,
+			gittypes.AccessTokenScopeWritePackage,
+			gittypes.AccessTokenScopeDeletePackage:
+			add("write:package")
+		case gittypes.AccessTokenScopeReadPackage:
+			add("read:package")
+		case gittypes.AccessTokenScopeSudo:
+			add("write:admin")
+		default:
+			add(gitea.AccessTokenScope(s))
+		}
+	}
+	return res
 }

@@ -247,3 +247,35 @@ func initMockeryMocks(tt *tokenTests) {
 	tt.fields.gitClients[git.ProviderGitea] = mockGitClient
 	mockeryutils.InitMocks(&mockGitClient.Mock, tt.mocks)
 }
+
+func TestCreateTokenRequestsAllPages(t *testing.T) {
+	cr := &infrav1alpha1.Token{
+		ObjectMeta: metav1.ObjectMeta{
+			Namespace: "test-ns",
+			Name:      "edge-cluster",
+		},
+	}
+
+	var all []*types.AccessToken
+	for id := int64(1); id <= 34; id++ {
+		all = append(all, &types.AccessToken{ID: id, Name: fmt.Sprintf("cluster-%02d", id)})
+	}
+	all = append(all, &types.AccessToken{ID: 99, Name: cr.GetTokenName()})
+
+	mockGitClient := new(gitclientmocks.MockClient)
+	var seenOpts types.ListAccessTokensOptions
+	mockGitClient.On("ListAccessTokens", mock.AnythingOfType("types.ListAccessTokensOptions")).
+		Return(func(opts types.ListAccessTokensOptions) []*types.AccessToken {
+			seenOpts = opts
+			if opts.Page < 0 {
+				return all
+			}
+			return all[:30]
+		}, (*types.Response)(nil), error(nil))
+
+	r := &reconciler{}
+	err := r.createToken(context.Background(), mockGitClient, cr)
+	require.NoError(t, err)
+	require.Equal(t, -1, seenOpts.Page, "createToken must request all pages so tokens past row 30 are found")
+	mockGitClient.AssertNotCalled(t, "CreateAccessToken", mock.Anything)
+}
