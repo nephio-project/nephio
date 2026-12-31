@@ -484,3 +484,32 @@ func TestInMemoryStorage_Clear(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Empty(t, resources)
 }
+
+func TestDraftEditsDoNotChangeApprovedRevision(t *testing.T) {
+	ctx := context.Background()
+	store := NewInMemoryStorage()
+	kind := ResourceTypeFocomProvisioningRequest
+	original := models.NewFocomProvisioningRequestData(
+		"default", "cluster", "example", "cloud", "default", "sample", "v1",
+		map[string]any{"zones": []any{map[string]any{"region": "east"}}},
+	)
+	original.Metadata["owner"] = map[string]string{"team": "blue"}
+	id, rev := original.ID, original.RevisionID
+	require.NoError(t, store.CreateDraft(ctx, kind, original))
+	require.NoError(t, store.ValidateDraft(ctx, kind, id))
+	require.NoError(t, store.ApproveDraft(ctx, kind, id))
+	require.NoError(t, store.CreateDraftFromRevision(ctx, kind, id, rev))
+
+	data, err := store.GetDraft(ctx, kind, id)
+	require.NoError(t, err)
+	draft := data.(*models.FocomProvisioningRequestData)
+	draft.TemplateParameters["zones"].([]any)[0].(map[string]any)["region"] = "west"
+	draft.Metadata["owner"].(map[string]string)["team"] = "green"
+	require.NoError(t, store.DeleteDraft(ctx, kind, id))
+
+	saved, err := store.GetRevision(ctx, kind, id, rev)
+	require.NoError(t, err)
+	approved := saved.(*models.RevisionStorage).RevisionData.(*models.FocomProvisioningRequestData)
+	assert.Equal(t, []any{map[string]any{"region": "east"}}, approved.TemplateParameters["zones"])
+	assert.Equal(t, map[string]string{"team": "blue"}, approved.Metadata["owner"])
+}
