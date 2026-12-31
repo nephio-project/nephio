@@ -18,6 +18,8 @@ package models
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"time"
 )
 
@@ -57,23 +59,37 @@ func (f *FocomProvisioningRequestData) Clone() *FocomProvisioningRequestData {
 		TemplateVersion: f.TemplateVersion,
 	}
 
-	// Deep copy template parameters
-	if f.TemplateParameters != nil {
-		clone.TemplateParameters = make(map[string]interface{})
-		for k, v := range f.TemplateParameters {
-			clone.TemplateParameters[k] = v
-		}
-	}
-
-	// Deep copy metadata if it exists
-	if f.Metadata != nil {
-		clone.Metadata = make(map[string]interface{})
-		for k, v := range f.Metadata {
-			clone.Metadata[k] = v
-		}
-	}
-
+	clone.TemplateParameters = cloneFields(f.TemplateParameters)
+	clone.Metadata = cloneFields(f.Metadata)
 	return clone
+}
+
+// Drafts may edit objects and arrays nested inside JSON fields.
+func cloneFields(fields map[string]any) map[string]any {
+	result := maps.Clone(fields)
+	for key, value := range result {
+		result[key] = cloneFieldValue(value)
+	}
+	return result
+}
+
+func cloneFieldValue(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		return cloneFields(v)
+	case []any:
+		items := slices.Clone(v)
+		for i, item := range items {
+			items[i] = cloneFieldValue(item)
+		}
+		return items
+	case map[string]string:
+		return maps.Clone(v)
+	case []string:
+		return slices.Clone(v)
+	default:
+		return v
+	}
 }
 
 // Update applies updates to the FocomProvisioningRequestData
